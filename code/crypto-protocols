@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+
+from pysodium import *
+import struct
+import sys
+
+# Convert the 64-bit unsigned integer n to a scalar (a little-endian
+# byte array of length crypto_core_ristretto255_SCALARBYTES)
+def int_to_scalar(n):
+    scalar = struct.pack('<Q', n) + \
+        bytes(crypto_core_ristretto255_SCALARBYTES - 8)
+    return scalar
+
+if sodium_init() < 0:
+    print("Cannot initialize libsodium", file=sys.stderr)
+    sys.exit(1)
+
+argc = len(sys.argv)
+
+if argc > 1 and sys.argv[1] == "randscalar":
+    r = crypto_core_ristretto255_scalar_random()
+    sys.stdout.buffer.write(r)
+
+elif argc > 1 and sys.argv[1] == "priv-to-pub":
+    priv = sys.stdin.buffer.read(crypto_core_ristretto255_SCALARBYTES)
+    pub = crypto_scalarmult_ristretto255_base(priv)
+    sys.stdout.buffer.write(pub)
+
+elif argc > 1 and sys.argv[1] == "dh":
+    bobPublic = sys.stdin.buffer.read(crypto_core_ristretto255_BYTES)
+    alicePrivate = crypto_core_ristretto255_scalar_random()
+    alicePublic = crypto_scalarmult_ristretto255_base(alicePrivate)
+    dhSharedPoint = crypto_scalarmult_ristretto255(alicePrivate, bobPublic)
+    hashedShared = crypto_generichash(dhSharedPoint, outlen=crypto_generichash_BYTES)
+    sys.stdout.buffer.write(alicePublic)
+    sys.stdout.buffer.write(hashedShared)
+
+elif argc > 1 and sys.argv[1] == "elgamal":
+    bobPublic = sys.stdin.buffer.read(crypto_core_ristretto255_BYTES)
+    message = sys.argv[2].encode('utf-8')
+    alicePrivate = crypto_core_ristretto255_scalar_random()
+    alicePublic = crypto_scalarmult_ristretto255_base(alicePrivate)
+    dhSharedPoint = crypto_scalarmult_ristretto255(alicePrivate, bobPublic)
+    hashedShared = crypto_generichash(dhSharedPoint, outlen=crypto_generichash_BYTES)
+    nonce = randombytes(crypto_secretbox_NONCEBYTES)
+    encryptPlain = crypto_secretbox(message, nonce, hashedShared)
+    sys.stdout.buffer.write(alicePublic)
+    sys.stdout.buffer.write(nonce)
+    sys.stdout.buffer.write(encryptPlain)
+
+elif argc > 1 and sys.argv[1] == "sss":
+    secretS = sys.stdin.buffer.read(crypto_core_ristretto255_SCALARBYTES)
+    n = int(sys.argv[2])
+    t = int(sys.argv[3])
+    if t > n:
+        print("t must be <= n", file=sys.stderr)
+        sys.exit(1)
+    secretShares = []
+    randomInt = [secretS]
+    for i in range(0, t-1):
+        randomInt.append(crypto_core_ristretto255_scalar_random())
+
+    def scalarPow(scalarValue, pow):
+        if pow == 0:
+            return int_to_scalar(1)
+        result = int_to_scalar(1)
+        for i in range(0, pow):
+            result = crypto_core_ristretto255_scalar_mul(result, scalarValue)
+        return result
+
+    for i in range(1, n + 1):
+        x = int_to_scalar (i)
+        for j in range(0, t):
+            term = crypto_core_ristretto255_scalar_mul(randomInt[j], scalarPow(x, j))
+            if j == 0:
+                y = term
+            else:
+                y = crypto_core_ristretto255_scalar_add(y, term)
+            if j == t - 1:
+                secretShares.append((x, y))
+
+    for i in range(0,n):
+        sys.stdout.buffer.write(secretShares[i][1])
+
+elif argc > 1 and sys.argv[1] == "combine":
+    t = len(sys.argv) - 2
+
+    if t<2:
+        print("t must be >= 2", file=sys.stderr)
+        sys.exit(1)
+
+    secretShares = []
+    for i in range(0, t):
+        share = sys.stdin.buffer.read(crypto_core_ristretto255_SCALARBYTES)
+        secretShares.append(share)
+    x = []
+    for i in range(2, t+2):
+        x.append(int(sys.argv[i]))
+    lagrange = []
+    for i in range(0,t):
+        res = int_to_scalar(1)
+        for j in range(0,t):
+            if i != j:
+                num = int_to_scalar(x[j])
+                den = crypto_core_ristretto255_scalar_sub(int_to_scalar(x[j]), int_to_scalar(x[i]))
+                val = crypto_core_ristretto255_scalar_mul(num, crypto_core_ristretto255_scalar_invert(den))
+                res = crypto_core_ristretto255_scalar_mul(res, val)
+        lagrange.append(res)
+    ans = int_to_scalar(0)
+    for i in range(0,t):
+        ans = crypto_core_ristretto255_scalar_add(ans,crypto_core_ristretto255_scalar_mul(lagrange[i], secretShares[i]))
+
+    sys.stdout.buffer.write(ans)
+    
+
+elif argc > 1 and sys.argv[1] == "zkp":
+    privA = sys.stdin.buffer.read(crypto_core_ristretto255_SCALARBYTES)
+    pubA = crypto_scalarmult_ristretto255_base(privA)
+    message = sys.argv[2].encode('utf-8')
+    r = crypto_core_ristretto255_scalar_random()
+    R = crypto_scalarmult_ristretto255_base(r)
+    c = crypto_hash_sha512(R + pubA + message)
+    challengeC = crypto_core_ristretto255_scalar_reduce(c)
+    z = crypto_core_ristretto255_scalar_add(
+        r,
+        crypto_core_ristretto255_scalar_mul(challengeC, privA)
+    )
+    sys.stdout.buffer.write(pubA)
+    sys.stdout.buffer.write(R)
+    sys.stdout.buffer.write(z)
+
+elif argc > 1 and sys.argv[1] == "break-schnorr":
+    peggyPubA = sys.stdin.buffer.read(crypto_core_ristretto255_BYTES)
+    R1 = sys.stdin.buffer.read(crypto_core_ristretto255_BYTES)
+    z1 = sys.stdin.buffer.read(crypto_core_ristretto255_SCALARBYTES)
+    R2 = sys.stdin.buffer.read(crypto_core_ristretto255_BYTES)
+    z2 = sys.stdin.buffer.read(crypto_core_ristretto255_SCALARBYTES)
+
+    if R1 != R2:
+        print("Error: R1 != R2, attack not possible", file=sys.stderr)
+        sys.exit(1)
+
+    message1 = sys.argv[2].encode('utf-8')
+    message2 = sys.argv[3].encode('utf-8')
+
+    c1 = crypto_hash_sha512(R1 + peggyPubA + message1)
+    c2 = crypto_hash_sha512(R2 + peggyPubA + message2)
+    challengeC1 = crypto_core_ristretto255_scalar_reduce(c1)
+    challengeC2 = crypto_core_ristretto255_scalar_reduce(c2)
+
+    peggyPrivA = crypto_core_ristretto255_scalar_mul(crypto_core_ristretto255_scalar_sub(z1, z2), crypto_core_ristretto255_scalar_invert(crypto_core_ristretto255_scalar_sub(challengeC1, challengeC2)))
+    sys.stdout.buffer.write(peggyPrivA)
+
+else:
+    print("Unknown args", file=sys.stderr)
